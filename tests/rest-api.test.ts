@@ -25,7 +25,13 @@ jest.mock('../src/store/userStore', () => ({
   updateUser: jest.fn(),
 }));
 
+jest.mock('../src/services/coachChatService', () => ({
+  ...jest.requireActual('../src/services/coachChatService'),
+  getCoachChatReply: jest.fn(),
+}));
+
 import app from '../src/index';
+import { getCoachChatReply, GeminiRequestError } from '../src/services/coachChatService';
 import { hashPassword, signAuthToken } from '../src/services/authService';
 import {
   listWorkoutPlansPaginated,
@@ -448,6 +454,49 @@ describe('REST API', () => {
       pageSize: 5,
     });
     expect(response.body.pagination.totalPages).toBe(2);
+  });
+
+  it('maps a Gemini overload to 503 with a friendly message', async () => {
+    (getUserById as jest.MockedFunction<typeof getUserById>).mockResolvedValue(userFixture);
+    (getCoachChatReply as jest.MockedFunction<typeof getCoachChatReply>).mockRejectedValue(
+      new GeminiRequestError('The model is overloaded. Please try again later.', 503)
+    );
+
+    const response = await request(app)
+      .post('/ai/coach-chat')
+      .set(authHeader())
+      .send({ message: 'Give me a tip' });
+
+    expect(response.status).toBe(503);
+    expect(response.body.error).toBe('Coach chat failed');
+    expect(response.body.details).toMatch(/temporarily overloaded/i);
+  });
+
+  it('maps a Gemini rate limit to 429', async () => {
+    (getUserById as jest.MockedFunction<typeof getUserById>).mockResolvedValue(userFixture);
+    (getCoachChatReply as jest.MockedFunction<typeof getCoachChatReply>).mockRejectedValue(
+      new GeminiRequestError('Quota exceeded', 429)
+    );
+
+    const response = await request(app)
+      .post('/ai/coach-chat')
+      .set(authHeader())
+      .send({ message: 'Give me a tip' });
+
+    expect(response.status).toBe(429);
+  });
+
+  it('returns the coach reply on success', async () => {
+    (getUserById as jest.MockedFunction<typeof getUserById>).mockResolvedValue(userFixture);
+    (getCoachChatReply as jest.MockedFunction<typeof getCoachChatReply>).mockResolvedValue('Drink water.');
+
+    const response = await request(app)
+      .post('/ai/coach-chat')
+      .set(authHeader())
+      .send({ message: 'Give me a tip' });
+
+    expect(response.status).toBe(200);
+    expect(response.body.reply).toBe('Drink water.');
   });
 
   it('registers a user and returns a token', async () => {

@@ -39,8 +39,28 @@ interface GeminiResponse {
   candidates?: GeminiCandidate[];
   error?: {
     message?: string;
+    status?: string;
   };
 }
+
+/** Error from the Gemini API carrying the upstream HTTP status. */
+export class GeminiRequestError extends Error {
+  readonly status: number;
+  readonly retryable: boolean;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'GeminiRequestError';
+    this.status = status;
+    // 429 = quota/rate limit, 503 = model overloaded, 500/502/504 = transient upstream faults.
+    this.retryable = status === 429 || status >= 500;
+  }
+}
+
+const GEMINI_MAX_ATTEMPTS = 3;
+const GEMINI_RETRY_DELAYS_MS = [800, 2000];
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function formatPlanSummary(plan: WorkoutPlan): string {
   const exercises = plan.exercises
@@ -190,6 +210,36 @@ async function requestGemini(
   contents: GeminiContent[],
   maxOutputTokens: number
 ): Promise<GeminiResponse> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= GEMINI_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await requestGeminiOnce(contents, maxOutputTokens);
+    } catch (error) {
+      lastError = error;
+      const retryable =
+        error instanceof GeminiRequestError ? error.retryable : error instanceof TypeError; // fetch network failure
+      if (!retryable || attempt === GEMINI_MAX_ATTEMPTS) {
+        throw error;
+      }
+      const delay = GEMINI_RETRY_DELAYS_MS[attempt - 1] ?? 2000;
+      logger.warn('Gemini request failed, retrying', {
+        attempt,
+        delayMs: delay,
+        status: error instanceof GeminiRequestError ? error.status : undefined,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      await sleep(delay);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Gemini request failed');
+}
+
+async function requestGeminiOnce(
+  contents: GeminiContent[],
+  maxOutputTokens: number
+): Promise<GeminiResponse> {
   const response = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${config.gemini.model}:generateContent`,
     {
@@ -209,10 +259,21 @@ async function requestGemini(
     }
   );
 
-  const payload = (await response.json()) as GeminiResponse;
+  let payload: GeminiResponse;
+  try {
+    payload = (await response.json()) as GeminiResponse;
+  } catch {
+    throw new GeminiRequestError(
+      `Gemini returned an unreadable response (${response.status})`,
+      response.status || 502
+    );
+  }
 
   if (!response.ok) {
-    throw new Error(payload.error?.message || 'Gemini request failed');
+    throw new GeminiRequestError(
+      payload.error?.message || 'Gemini request failed',
+      response.status
+    );
   }
 
   return payload;
